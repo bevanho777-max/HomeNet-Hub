@@ -19,7 +19,8 @@ RUN if [ -n "$APT_MIRROR" ]; then sed -i "s#//deb.debian.org/#//${APT_MIRROR}/#g
 
 COPY package.json package-lock.json* ./
 # omit dev deps; build native modules against this node
-RUN npm install --omit=dev --no-audit --no-fund
+# The Node base image already ships headers for its own ABI.
+RUN npm_config_nodedir=/usr/local npm install --omit=dev --no-audit --no-fund
 
 # ---------- stage 2: runtime ----------
 FROM node:20-bookworm-slim AS runtime

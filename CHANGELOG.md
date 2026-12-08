@@ -49,6 +49,12 @@ on screen is the one from `package.json`, and this file is what needs fixing.
 
 ---
 
+## v2.53.1 — 2026-12-08
+
+Use the Node base image’s headers for native dependencies so builds do not need to download them again. Monitoring behavior is the same as v2.53.0.
+
+---
+
 ## v2.53.0 — 2026-12-08
 
 - Recognize Basalt before its llama.cpp-compatible slot API. The inference card shows the engine version, live slots, and the engine's finished-request timings.
