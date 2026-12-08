@@ -31,6 +31,8 @@
 //              max_tokens, prompt_read, elapsed_s), shown in the first free cell. Per-slot
 //              max_tokens is not reported, so a slot stream has no progress bar.
 //
+//   Basalt     /metrics JSON for slot counts, queue and finished timings. Active slots
+//              add per-request phase, progress and throughput from /slots.
 // v2.29: a node with `engine:` (inference_nodes) is read where the engine detector found it
 // (engine.js) -- llama.cpp or Strata, whichever port answered -- and is re-read from scratch
 // when that changes. Three failed readings in a row ask the detector to look again.
@@ -121,7 +123,7 @@ function meanRate(readings) {
 function newestPrefill(tasks) {
   let best = null;
   for (const t of tasks) {
-    const v = t.phase === 'prefill' ? (t.pp.length >= 2 ? meanRate(t.pp) : null) : t.prefill;
+    const v = t.phase === 'prefill' ? (t.tps ?? meanRate(t.pp)) : t.prefill;
     if (v > 0 && (!best || t.first > best.first)) best = { first: t.first, v };
   }
   return best ? round1(best.v) : null;
@@ -233,10 +235,11 @@ export class LiveCollector {
     try {
       const t0 = Date.now();
       // v2.50 status only: an engine without slots (Ollama / LM Studio / OpenAI API), or one that wants a key we lack
-      if (def.auth || st.locked || !(def.kind === 'llamacpp' || def.kind === 'strata')) await this._plain(def, st);
+      if (def.auth || st.locked || !['llamacpp', 'strata', 'basalt'].includes(def.kind)) await this._plain(def, st);
       else {
         try {
           if (def.kind === 'llamacpp') await this._llamacpp(def, st, now);
+          else if (def.kind === 'basalt') await this._basalt(def, st, now);
           else await this._strata(def, st, now);
           st.plain = false;
         } catch (e) {
@@ -387,20 +390,62 @@ export class LiveCollector {
     }
   }
 
-  /** v2.46 Strata: requests[] (newest first) -> one record each, oldest first */
-  _strataRecords(id, reqs) {
+  /** Engine-reported finished requests (newest first), recorded in completion order. */
+  _finishedRecords(id, reqs, tokensRead = (r) => r.prompt_read) {
     const rows = reqs.map((r) => {
       const t0 = Number(r?.time);
       const dur = Number.isFinite(Number(r?.duration_s)) ? Number(r.duration_s) : ((Number(r?.prompt_ms) || 0) + (Number(r?.decode_ms) || 0)) / 1000;
       return { r, at: (t0 + dur) * 1000 };
     }).filter((x) => Number.isFinite(x.at) && x.at > 0).sort((a, b) => a.at - b.at);
     for (const { r, at } of rows) {
-      const pr = Number(r.prompt_read), pms = Number(r.prompt_ms), dec = Number(r.decode_tok_s);
+      const pr = Number(tokensRead(r)), pms = Number(r.prompt_ms), dec = Number(r.decode_tok_s);
       this._record(id, { at, prefill: pr >= MIN_PREFILL_TOKENS && pms > 0 ? pr / (pms / 1000) : null, decode: dec > 0 ? dec : null });
     }
   }
 
   // ── Strata ─────────────────────────────────────────────────────────
+  async _basalt(def, st, now) {
+    const base = def.url.replace(/\/+$/, '');
+    const key = def.key_env ? this.env[def.key_env] : null;
+    const headers = { Accept: 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) };
+    const m = await getJson(`${base}/metrics`, headers, this.timeoutMs);
+    const L = m?.live;
+    const count = Number(L?.slots?.total);
+    const active = Number(L?.slots?.active);
+    if (!Number.isInteger(count) || count < 1 || !Number.isInteger(active) || active < 0) {
+      throw new Error('invalid Basalt slot metrics');
+    }
+    st.maxStreams = Math.min(count, MAX_STREAMS);
+    st.held = [];
+    st.queued = Math.max(0, Number(L.slots.queue_depth ?? L.queued) || 0);
+    st.selfRecord = false;
+    const reqs = Array.isArray(m.requests) ? m.requests : [];
+    const read = (r) => Math.max(0, Number(r.prompt_tokens) - Number(r.reused ?? 0));
+    this._finishedRecords(def.id, reqs, read);
+    const seen = new Set();
+    if (active > 0) {
+      const slots = await getJson(`${base}/slots`, headers, this.timeoutMs);
+      if (!Array.isArray(slots)) throw new Error('invalid Basalt slots');
+      for (const s of slots) {
+        const cell = s?.id;
+        if (!s?.is_processing || !Number.isInteger(cell) || cell < 0 || cell >= st.maxStreams) continue;
+        const phase = s.state === 'prefill' ? 'prefill' : 'decode';
+        const task = this._observe(st, now, {
+          key: `${cell}:${s.started ?? ''}`, cell, phase, gen: Number(s.generated) || 0,
+          prompt: int(s.prompt_tokens), read: int(s.prefill_done),
+          max: Number(s.max_tokens) > 0 ? int(s.max_tokens) : null, elapsed: null,
+        }, seen);
+        const rate = Number(phase === 'prefill' ? (active === 1 ? L.prefill_tok_s_mean : null) : s.tok_s);
+        task.tps = rate > 0 ? rate : null;
+        if (phase === 'decode' && read(s) >= MIN_PREFILL_TOKENS && Number(s.prompt_ms) > 0) {
+          task.prefill = read(s) / (Number(s.prompt_ms) / 1000);
+          task.prefillExact = true;
+        }
+      }
+    }
+    this._endUnseen(st, now, seen);
+  }
+
   async _strata(def, st, now) {
     const base = def.url.replace(/\/+$/, '');
     const key = def.key_env ? this.env[def.key_env] : null;
@@ -461,7 +506,7 @@ export class LiveCollector {
     // ended streams: match Strata's own record by start time (requests[].time = START)
     this._endUnseen(st, now, seen, (task) => reqs.find((r) => Math.abs(Number(r.time) * 1000 - task.start) < 5000) || null);
     // v2.46 every finished request not recorded yet
-    this._strataRecords(def.id, reqs);
+    this._finishedRecords(def.id, reqs);
   }
 
   /** /v1/status last_timings: the last request's exact figures (also after a hub restart) */
@@ -497,9 +542,9 @@ export class LiveCollector {
       for (const t of tasks) {
         const c = streams[t.cell];
         if (!c) continue;
-        const prefillRate = t.phase === 'prefill' && t.pp.length >= 2 ? meanRate(t.pp) : null;
+        const prefillRate = t.phase === 'prefill' ? (t.tps ?? meanRate(t.pp)) : null;
         Object.assign(c, {
-          state: t.phase, tps: t.phase === 'decode' ? round1(windowRate(t.dec)) : round1(prefillRate),
+          state: t.phase, tps: t.phase === 'decode' ? round1(t.tps ?? windowRate(t.dec)) : round1(prefillRate),
           gen: t.gen ?? null, max: t.max ?? null, prompt: t.prompt ?? null, read: t.phase === 'prefill' ? t.read ?? null : null, held: null,
         });
       }
@@ -517,7 +562,7 @@ export class LiveCollector {
         decoding: dec.length, decode_tps: round1(decode),
         decode_avg: withRate.length ? round1(decode / withRate.length) : null,
         // a lone request: its own prefill (exact when the server gave it) and progress
-        prefill_tps: lone ? round1(lone.phase === 'prefill' ? (lone.pp.length >= 2 ? meanRate(lone.pp) : null) : lone.prefill) : null,
+        prefill_tps: lone ? round1(lone.phase === 'prefill' ? (lone.tps ?? meanRate(lone.pp)) : lone.prefill) : null,
         prefill_exact: !!(lone && lone.phase === 'decode' && lone.prefillExact),
         prefill_read: lone && lone.phase === 'prefill' ? lone.read ?? null : null,
         prefilling: streams.filter((s) => s.state === 'prefill').map((s) => s.n),

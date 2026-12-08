@@ -40,7 +40,7 @@ const PROBE_TIMEOUT_MS = 2500;
 const POKE_MIN_MS = 30000;          // a re-probe asked for by the live reader: at most this often
 const RETRY_MS = 60000;             // a node no port answered (switched off): look again this soon
 
-export const ENGINE_NAMES = { strata: 'Strata', llamacpp: 'llama.cpp', ollama: 'Ollama', lmstudio: 'LM Studio', openai: 'OpenAI API' };
+export const ENGINE_NAMES = { strata: 'Strata', basalt: 'Basalt', llamacpp: 'llama.cpp', ollama: 'Ollama', lmstudio: 'LM Studio', openai: 'OpenAI API' };
 // v2.50 engines the live reader can only check for an answer (no slots, no counters)
 export const PLAIN_ENGINES = new Set(['ollama', 'lmstudio', 'openai']);
 const LOOPBACK = /^(127\.|::1$|::ffff:127\.)/i;
@@ -63,7 +63,7 @@ export function llmPorts(c) {
   for (const l of ls) if (!LOOPBACK.test(String(l?.addr ?? ''))) add(l?.port);
   return out.slice(0, 6);
 }
-export const PROM_JOBS = ['strata', 'llamacpp', 'llama_logs'];
+export const PROM_JOBS = ['strata', 'basalt', 'llamacpp', 'llama_logs'];
 
 // a host inside a PromQL regex (in a PromQL string: the backslash itself is escaped)
 const reHost = (h) => String(h).replace(/\./g, '\\\\.');
@@ -81,24 +81,37 @@ export function nodeCounters(n) {
   const all = { host: e.host, ports: [...new Set([...e.ports, ...(e.counter_ports || [])])] };
   // (v2.50 follow: the engine answers on whatever port the agent reports -- every port of the host; Prometheus only
   //  ever scrapes the one /api/prom/sd names, so no other series of the host carries these families)
-  const fam = e.follow ? (m) => `${m}{instance=~"${reHost(e.host)}:[0-9]+"}` : (m) => `${m}{instance=~"${instanceRe(all)}"}`;
-  const requests = [fam('strata:requests_total')];
+  const instance = e.follow ? `${reHost(e.host)}:[0-9]+` : instanceRe(all);
+  // Select both engines' series by name so a switch on the same port keeps both histories.
+  const fam = (...names) => `{__name__=~"${names.join('|')}",instance=~"${instance}"}`;
+  const requests = [fam('strata:requests_total', 'basalt_requests_finished_total')];
   if (e.logs) requests.push(`homenet_llama_requests_total{instance="${e.host}:${e.logs}",${e.logs_unit ? `unit="${e.logs_unit}"` : 'role="chat"'}}`);
   return {
-    tokens: [fam('llamacpp:prompt_tokens_total'), fam('llamacpp:prompt_tokens_cached_total'), fam('llamacpp:tokens_predicted_total')],
-    net: [fam('llamacpp:prompt_tokens_total'), fam('llamacpp:tokens_predicted_total')],
-    generated: [fam('llamacpp:tokens_predicted_total')],
+    // Basalt counts reused tokens in the prompt total; its cache series is subtracted only for net.
+    tokens: [fam('llamacpp:prompt_tokens_total', 'llamacpp:prompt_tokens_cached_total', 'llamacpp:tokens_predicted_total',
+      'basalt_prompt_tokens_total', 'basalt_generation_tokens_total')],
+    net: [fam('llamacpp:prompt_tokens_total', 'llamacpp:tokens_predicted_total', 'basalt_prompt_tokens_total',
+      'basalt_generation_tokens_total', 'basalt_prefix_cache_hit_tokens_total')],
+    generated: [fam('llamacpp:tokens_predicted_total', 'basalt_generation_tokens_total')],
     requests,
     ...(n.counters || {}),
   };
 }
 
 /** the Prefill / Decode query of a node_speed target: last non-idle 5 m rates + when */
-export function speedQuery(e, lookback = '7d') {
+export function speedQuery(e, lookback = '7d', kind = null) {
   const sel = e.follow ? (m) => `${m}{instance=~"${reHost(e.host)}:[0-9]+"}` : (m) => `${m}{instance=~"${instanceRe(e)}"}`;
-  const rate = (a, b) => `(sum(rate(${sel(a)}[5m])) / sum(rate(${sel(b)}[5m])) > 0)`;
-  const pp = rate('llamacpp:prompt_tokens_total', 'llamacpp:prompt_seconds_total');
-  const tg = rate('llamacpp:tokens_predicted_total', 'llamacpp:tokens_predicted_seconds_total');
+  const sumRate = (m) => `sum(rate(${sel(m)}[5m]))`;
+  const rate = (a, b, cached = null) => {
+    const num = cached ? `(${sumRate(a)} - ${sumRate(cached)})` : sumRate(a);
+    return `(${num} / ${sumRate(b)} > 0)`;
+  };
+  const pp = kind === 'basalt'
+    ? rate('basalt_prompt_tokens_total', 'basalt_prompt_seconds_total', 'basalt_prefix_cache_hit_tokens_total')
+    : rate('llamacpp:prompt_tokens_total', 'llamacpp:prompt_seconds_total');
+  const tg = kind === 'basalt'
+    ? rate('basalt_generation_tokens_total', 'basalt_decode_seconds_total')
+    : rate('llamacpp:tokens_predicted_total', 'llamacpp:tokens_predicted_seconds_total');
   const lbl = (q, k) => `label_replace(${q}, "k", "${k}", "", "")`;
   return [
     lbl(`round(last_over_time(${pp}[${lookback}:1m]), 0.1)`, 'pp'),
@@ -227,6 +240,18 @@ export class EngineDetector {
       const fail = (what, e) => { if (e?.status === 401 || e?.status === 403) locked = true; errs.push(`${what} ${errText(e)}`); };
       try {
         const { j } = await probeOne(`${base}/v1/status`, headers);
+        // Basalt's llama.cpp-compatible /slots is not its engine identity.
+        if (typeof j?.backend === 'string' && /^basalt(?:[-_]|$)/i.test(j.backend)) {
+          let props;
+          try { ({ j: props } = await probeOne(`${base}/props`, headers)); } catch { /* the status still identifies it */ }
+          found = {
+            engine: 'basalt', port, mirror: false, slots: Number(props?.total_slots) || null,
+            model: modelText(j.model || props?.model_alias || ''),
+            version: typeof props?.build_info === 'string' ? modelText(props.build_info.replace(/^basalt\s+/i, '')) : null,
+            context: Number(j.context) || null,
+          };
+          break;
+        }
         if (j && typeof j === 'object' && !Array.isArray(j) && (j.concurrency || j.activity)) {
           found = { engine: 'strata', port, mirror: false, slots: Number(j.concurrency?.serving) || null };
           break;
@@ -345,6 +370,7 @@ export class EngineDetector {
       engine: c?.engine || null, name: c ? ENGINE_NAMES[c.engine] : null, host: n.def.host, port: c?.port ?? null,
       mirror: !!c?.mirror, slots: c?.slots ?? null, since: c?.since ?? null, checked: n.checked || null,
       candidates: this.portsOf(n), error: n.error,
+      ...(c?.engine === 'basalt' ? { model: c.model || null, version: c.version || null, context: c.context || null } : {}),
       // v2.50 (follow nodes) the model it serves, a key the hub does not have, the configured ports
       ...(n.def.follow ? { follow: n.def.follow, model: c?.model || null, auth: !!c?.auth, configured: n.def.ports } : {}),
     };
@@ -372,6 +398,7 @@ export class EngineDetector {
       if (job === 'llama_logs') {
         if (n.def.logs) out.push({ targets: [`${n.def.host}:${n.def.logs}`], labels });
       } else if (n.cur?.engine === job && !(n.def.follow && n.cur.auth) && this.scrapable(n)) {   // (v2.50 a key the hub lacks: nothing to scrape with)
+        if (job === 'basalt' && n.cur.model) labels.model = n.cur.model;
         out.push({ targets: [`${n.def.host}:${n.cur.port}`], labels });
       }
     }

@@ -350,7 +350,8 @@ export class Scheduler {
     const prom = nt.source?.prometheus;
     if (!prom) throw new Error('node_speed: the nodes target has no prometheus');
     const now = Math.floor(Date.now() / 1000);
-    const result = await promQuery(prom, speedQuery(node.engine, target.freshness?.lookback || '7d'), now);
+    const kind = this.ctx.engine?.info(node.id)?.engine;
+    const result = await promQuery(prom, speedQuery(node.engine, target.freshness?.lookback || '7d', kind), now);
     return { status: 'success', data: { resultType: 'vector', result } };
   }
 

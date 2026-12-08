@@ -726,8 +726,8 @@ app.get('/api/live/stream', VIEW, async (req, reply) => {
 });
 
 // v2.29: Prometheus http_sd_configs -- the scrape targets of the inference nodes, by the
-// engine found on each (engine.js): strata (/metrics/prometheus), llamacpp (/metrics), and
-// llama_logs (the log exporters). LAN only, never through the reverse proxy: it lists
+// engine found on each (engine.js): strata (/metrics/prometheus), basalt and llamacpp
+// (/metrics), and llama_logs (the log exporters). LAN only: it lists
 // internal addresses. Prometheus keeps the last answer while the hub is down.
 app.get('/api/prom/sd/:job', async (req, reply) => {
   if (!directLanHit(req)) return reply.code(403).send({ error: 'LAN only' });

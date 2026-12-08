@@ -259,7 +259,7 @@ async function serverStarts(promUrl, s0, s1) {
  *     is known to have started inside the window (it counted from 0 then), else null.
  * Raw samples inside the window: a range vector ending at the window end.
  */
-export async function promCounterWindow(promUrl, selectors, startSec, endSec) {
+export async function promCounterWindow(promUrl, selectors, startSec, endSec, { subtractMetric = null } = {}) {
   const s0 = Math.floor(startSec), s1 = Math.floor(endSec), span = s1 - s0;
   if (span <= 0) return { value: 0, cover: [], drops: [], restarts: [], last: null };
   let total = 0, starts = null, last = null;
@@ -279,7 +279,8 @@ export async function promCounterWindow(promUrl, selectors, startSec, endSec) {
         if (st != null && st >= s0 - 5) { b = 0; from = Math.max(s0, Math.floor(st)); }
         else from = Number(vals[0]?.[0]) || s1;
       }
-      total += counterIncrease(vals, b);
+      const delta = counterIncrease(vals, b);
+      total += s.metric?.__name__ === subtractMetric ? -delta : delta;
       const c = coverOf(vals, b, from, s1);
       cover.push(...c.cover);
       // (the newest sample of any series: a series that ended earlier -- an exporter replaced the
@@ -289,7 +290,7 @@ export async function promCounterWindow(promUrl, selectors, startSec, endSec) {
     }
   }
   const rs = restarts.length ? await restartCuts(promUrl, restarts) : [];
-  return { value: Math.round(total), cover: mergeCover(cover), drops: mergeCover(rs.map((r) => [r.p, r.q])), restarts: rs, last };
+  return { value: Math.max(0, Math.round(total)), cover: mergeCover(cover), drops: mergeCover(rs.map((r) => [r.p, r.q])), restarts: rs, last };
 }
 
 export async function promIncreaseRange(promUrl, selectors, startSec, endSec) {
@@ -338,7 +339,7 @@ export function nodesOf(target) {
 /** the scrape address a counter kind depends on (null: not known) */
 function sourceOf(kind, sels, inst) {
   if (inst && (kind === 'tokens' || kind === 'net')) return inst.engine;
-  if (inst && kind === 'requests') return inst.job === 'strata' ? inst.engine : inst.logs;
+  if (inst && kind === 'requests') return inst.job === 'strata' || inst.job === 'basalt' ? inst.engine : inst.logs;
   const m = String(sels?.[0] || '').match(/instance="([^"]+)"/);
   return m ? m[1] : null;
 }
@@ -416,7 +417,11 @@ export async function nodeFigures(prom, n, start, end, rows, { inst = null, heal
     const f = FIELD(key);
     const mk = `${n.id}|${key}`;
     let w;
-    try { w = await promCounterWindow(prom, c[kind], start, end); }
+    try {
+      w = await promCounterWindow(prom, c[kind], start, end, {
+        subtractMetric: kind === 'net' ? 'basalt_prefix_cache_hit_tokens_total' : null,
+      });
+    }
     catch (e) {
       const detail = String(e?.message || e).slice(0, 160);
       k.error = { code: 'read', detail };

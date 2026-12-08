@@ -49,6 +49,16 @@ on screen is the one from `package.json`, and this file is what needs fixing.
 
 ---
 
+## v2.53.0 — 2026-12-08
+
+- Recognize Basalt before its llama.cpp-compatible slot API. The inference card shows the engine version, live slots, and the engine's finished-request timings.
+- Discover Basalt under `/api/prom/sd/basalt`, with the model reported by the engine. A dedicated Prometheus job scrapes `/metrics` with its own credentials.
+- Use Basalt's native prompt, cache, generated token, request, and timing series. Keep older series in the node ledger when an engine changes on the same port.
+
+Rebuild required for server and web changes.
+
+---
+
 ## v2.52.0 — 2026-11-25
 
 **`GET /api/target-errors`:hub 自己监测的项目里,哪些正在报错、从什么时候起、原因是什么** —— health-lite 新的「Hub-target-errors」层读它,

@@ -252,7 +252,7 @@ const targetsSchema = {
                 live: {
                   type: 'object',
                   required: ['kind', 'url'],
-                  properties: { kind: { enum: ['llamacpp', 'strata'] }, url: { type: 'string' }, key_env: { type: 'string' } },
+                  properties: { kind: { enum: ['llamacpp', 'strata', 'basalt'] }, url: { type: 'string' }, key_env: { type: 'string' } },
                   additionalProperties: false,
                 },
                 embed_endpoints: { type: 'array', items: { type: 'string' } },   // embedding host:port

@@ -202,7 +202,8 @@ function engineTitle(e) {
   if (!e) return '';
   const parts = [];
   if (e.engine) {
-    parts.push(t('engine_line', e.name, `${e.host}:${e.port}`, e.mirror));
+    const name = e.version ? `${e.name} ${e.version}` : e.name;
+    parts.push(t('engine_line', name, `${e.host}:${e.port}`, e.mirror));
     if (e.slots) parts.push(t('engine_slots', e.slots));
     if (e.since) parts.push(t('engine_since', hm(e.since / 1000)));
   } else parts.push(t('engine_unknown'));
@@ -362,8 +363,10 @@ export function renderNodes(gc, resolve) {
       + usageCells(meta, col.node);
 
     const eng = engineTitle(lv?.engine);
+    const engineLabel = lv?.engine?.engine === 'basalt'
+      ? ` · ${esc([lv.engine.name, lv.engine.version].filter(Boolean).join(' '))}` : '';
     return `<div class="node-col node-${state}${busy ? ' node-busy' : ''}" data-col="${idx}"${eng ? ` title="${esc(eng)}"` : ''}>`
-      + `<div class="node-head"${eng ? ` title="${esc(eng)}"` : ''}><span class="node-name">${esc(name)}</span><span class="node-port fit" data-min="10">· ${port}</span>${pub}</div>`
+      + `<div class="node-head"${eng ? ` title="${esc(eng)}"` : ''}><span class="node-name">${esc(name)}</span><span class="node-port fit" data-min="10">· ${port}${engineLabel}</span>${pub}</div>`
       + `<div class="node-model fit${modelCls}"${modelTitle || ` title="${esc(model)}"`}>${esc(model)}</div>`
       + `<div class="kv node-kv${anyMulti ? ' has-streams' : ''}">${cells}${multi ? streamsBar(lv, state === 'online' && lv.reachable) : (anyMulti ? '<div class="node-streams" data-m="0"></div>' : '')}</div>`
       + '</div>';
