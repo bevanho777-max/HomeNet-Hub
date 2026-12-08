@@ -151,13 +151,14 @@ export class LiveCollector {
   _done(id) {
     let d = this.done.get(id);
     if (d) return d;
-    d = { prefill: null, decode: null, recAt: 0, since: null, recNextAt: 0, dirty: false };
+    d = { prefill: null, decode: null, recAt: 0, basaltAt: 0, since: null, recNextAt: 0, dirty: false };
     const db = this.tsdb, tid = this.target?.id;
     if (db && tid) {
       const p = db.lastPoint(tid, `${id}_prefill`), q = db.lastPoint(tid, `${id}_decode`);
       if (p) d.prefill = { tps: p.value, at: p.ts * 1000, exact: true };
       if (q) d.decode = { tps: q.value, at: q.ts * 1000, exact: true };
       d.recAt = Number(db.metaGet?.(`live_rec_at:${id}`)) || Math.max(d.prefill?.at || 0, d.decode?.at || 0);
+      d.basaltAt = Number(db.metaGet?.(`live_rec_basalt_at:${id}`)) || 0;
       d.since = Number(db.metaGet?.(`live_rec_since:${id}`)) || null;
     }
     this.done.set(id, d);
@@ -166,23 +167,23 @@ export class LiveCollector {
 
   /**
    * v2.46 one finished request: { at (ms, when it ended), prefill, decode (t/s or null), exact }.
-   * Only requests newer than the newest one recorded (the same request is never counted twice,
-   * whichever way it is seen again).
+   * Basalt has its own watermark so its recent timings can be imported after switching
+   * from the compatibility poll, which may already have advanced the shared watermark.
    */
-  _record(id, { at, prefill = null, decode = null, exact = true }) {
+  _record(id, { at, prefill = null, decode = null, exact = true, engine = null }) {
     const d = this._done(id);
-    if (!(at > d.recAt)) return false;
-    d.recAt = at;
+    const mark = engine === 'basalt' ? 'basaltAt' : 'recAt';
+    if (!(at > d[mark])) return false;
+    d[mark] = at;
+    d.recAt = Math.max(d.recAt, at);
     d.dirty = true;
-    if (!d.since) d.since = at;
+    d.since = Math.min(d.since || at, at);
     const tid = this.target?.id;
-    if (prefill > 0) {
-      d.prefill = { tps: round1(prefill), at, exact };
-      if (tid) this._rows.push([at / 1000, tid, `${id}_prefill`, d.prefill.tps]);
-    }
-    if (decode > 0) {
-      d.decode = { tps: round1(decode), at, exact };
-      if (tid) this._rows.push([at / 1000, tid, `${id}_decode`, d.decode.tps]);
+    for (const [kind, speed] of [['prefill', prefill], ['decode', decode]]) {
+      if (!Number.isFinite(speed) || speed <= 0) continue;
+      const tps = round1(speed);
+      if (at >= (d[kind]?.at || 0)) d[kind] = { tps, at, exact };
+      if (tid) this._rows.push([at / 1000, tid, `${id}_${kind}`, tps]);
     }
     return true;
   }
@@ -190,12 +191,19 @@ export class LiveCollector {
   /** write this poll's records and the per-node marks */
   _flush() {
     const db = this.tsdb;
-    if (db && this._rows.length) { try { db.recordAt(this._rows); } catch (e) { console.error(`[live] record: ${e?.message || e}`); } }
+    if (db && this._rows.length) {
+      try { db.recordAt(this._rows); }
+      catch (e) { console.error(`[live] record: ${e?.message || e}`); return; }
+    }
     this._rows = [];
     for (const [id, d] of this.done) {
       if (!d.dirty) continue;
-      d.dirty = false;
-      try { db?.metaSet?.(`live_rec_at:${id}`, d.recAt); if (d.since) db?.metaSet?.(`live_rec_since:${id}`, d.since); } catch { /* next time */ }
+      try {
+        db?.metaSet?.(`live_rec_at:${id}`, d.recAt);
+        if (d.basaltAt) db?.metaSet?.(`live_rec_basalt_at:${id}`, d.basaltAt);
+        if (d.since) db?.metaSet?.(`live_rec_since:${id}`, d.since);
+        d.dirty = false;
+      } catch { /* next time */ }
     }
   }
 
@@ -391,7 +399,7 @@ export class LiveCollector {
   }
 
   /** Engine-reported finished requests (newest first), recorded in completion order. */
-  _finishedRecords(id, reqs, tokensRead = (r) => r.prompt_read) {
+  _finishedRecords(id, reqs, { tokensRead = (r) => r.prompt_read, engine } = {}) {
     const rows = reqs.map((r) => {
       const t0 = Number(r?.time);
       const dur = Number.isFinite(Number(r?.duration_s)) ? Number(r.duration_s) : ((Number(r?.prompt_ms) || 0) + (Number(r?.decode_ms) || 0)) / 1000;
@@ -399,7 +407,7 @@ export class LiveCollector {
     }).filter((x) => Number.isFinite(x.at) && x.at > 0).sort((a, b) => a.at - b.at);
     for (const { r, at } of rows) {
       const pr = Number(tokensRead(r)), pms = Number(r.prompt_ms), dec = Number(r.decode_tok_s);
-      this._record(id, { at, prefill: pr >= MIN_PREFILL_TOKENS && pms > 0 ? pr / (pms / 1000) : null, decode: dec > 0 ? dec : null });
+      this._record(id, { at, prefill: pr >= MIN_PREFILL_TOKENS && pms > 0 ? pr / (pms / 1000) : null, decode: dec > 0 ? dec : null, engine });
     }
   }
 
@@ -421,7 +429,7 @@ export class LiveCollector {
     st.selfRecord = false;
     const reqs = Array.isArray(m.requests) ? m.requests : [];
     const read = (r) => Math.max(0, Number(r.prompt_tokens) - Number(r.reused ?? 0));
-    this._finishedRecords(def.id, reqs, read);
+    this._finishedRecords(def.id, reqs, { tokensRead: read, engine: 'basalt' });
     const seen = new Set();
     if (active > 0) {
       const slots = await getJson(`${base}/slots`, headers, this.timeoutMs);

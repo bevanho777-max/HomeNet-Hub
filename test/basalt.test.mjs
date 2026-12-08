@@ -80,6 +80,35 @@ test('Basalt live slots and finished timings use native progress, rates and cach
   assert.equal(rows.length, 2);
 });
 
+test('a later prefill-only mark cannot hide Basalt decode after migration', async (t) => {
+  const now = Math.floor(Date.now() / 1000);
+  const rows = [];
+  const marks = new Map([[`live_rec_at:${node.id}`, (now - 10) * 1000]]);
+  const req = { time: now - 40, duration_s: 2, prompt_tokens: 200, reused: 80, prompt_ms: 600, decode_tok_s: 78.4 };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    live: { slots: { total: 1, active: 0, queue_depth: 0 } }, requests: [req],
+  }));
+  const tsdb = {
+    lastPoint: (_target, metric) => metric.endsWith('_prefill')
+      ? { value: 54.9, ts: now - 10 } : { value: 30.8, ts: now - 60 },
+    recordAt: (points) => rows.push(...points),
+    metaGet: (k) => marks.get(k),
+    metaSet: (k, v) => marks.set(k, v),
+  };
+  const live = new LiveCollector({ env: {}, tsdb });
+  const target = { nodes: [{ id: node.id, live: { kind: 'basalt', url: 'http://engine.example:8080' } }] };
+  live.configure({ id: 'live' }, target);
+  const report = (await live.poll()).nodes[node.id];
+  assert.equal(report.done_prefill.tps, 54.9);
+  assert.equal(report.done_decode.tps, 78.4);
+  assert.equal(marks.get(`live_rec_at:${node.id}`), (now - 10) * 1000);
+  assert.equal(marks.get(`live_rec_basalt_at:${node.id}`), (now - 38) * 1000);
+  const restarted = new LiveCollector({ env: {}, tsdb });
+  restarted.configure({ id: 'live' }, target);
+  await restarted.poll();
+  assert.equal(rows.length, 2);
+});
+
 test('the ledger retains old engine series and subtracts Basalt reuse only from net', async (t) => {
   const series = [
     ['llamacpp:prompt_tokens_total', 'strata', 60],
